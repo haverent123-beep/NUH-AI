@@ -87,143 +87,103 @@ def chat():
 
 # ---------------- IMAGE GENERATION ----------------
 
+
 @app.route("/api/image", methods=["POST"])
 def generate_image():
 
-    uploaded = request.files.get("image")
-
-    if uploaded:
-        prompt = str(request.form.get("prompt", "")).strip()
-    else:
-        data = request.get_json(silent=True) or {}
-        prompt = str(data.get("prompt", "")).strip()
+    # Get prompt from frontend
+    data = request.get_json(silent=True) or {}
+    prompt = str(data.get("prompt", "")).strip()
 
     if not prompt:
-        return jsonify({
-            "error": "Please describe the image or editing instructions."
-        }), 400
+        return jsonify({"error": "Please enter an image prompt."}), 400
 
     if len(prompt) > 4000:
+        return jsonify({"error": "Prompt is too long."}), 400
+
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID")
+    api_token = os.getenv("CLOUDFLARE_API_TOKEN")
+
+    if not account_id or not api_token:
         return jsonify({
-            "error": "Image prompt is too long (maximum 4000 characters)."
-        }), 400
+            "error": "Cloudflare credentials are missing in Render."
+        }), 503
+
+    model = "@cf/black-forest-labs/flux-1-schnell"
+
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/"
+        f"{account_id}/ai/run/{model}"
+    )
+
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json"
+    }
 
     try:
-        client = get_gemini_client()
-
-        # Gemini image generation model
-        model = os.getenv(
-            "GEMINI_IMAGE_MODEL",
-            "gemini-3.1-flash-image"
+        response = requests.post(
+            url,
+            headers=headers,
+            json={"prompt": prompt},
+            timeout=180
         )
 
-        # Prepare text-to-image request
-        contents = prompt
-        mode = "generate"
-
-        # Reference image editing
-        if uploaded:
-
-            if uploaded.mimetype not in (
-                "image/jpeg",
-                "image/png",
-                "image/webp"
-            ):
-                return jsonify({
-                    "error": "Upload a PNG, JPG, or WebP image."
-                }), 400
-
-            image_bytes = uploaded.read(8 * 1024 * 1024 + 1)
-
-            if not image_bytes:
-                return jsonify({
-                    "error": "Uploaded image is empty."
-                }), 400
-
-            if len(image_bytes) > 8 * 1024 * 1024:
-                return jsonify({
-                    "error": "Image is too large. Maximum 8 MB."
-                }), 413
-
-            image_part = types.Part.from_bytes(
-                data=image_bytes,
-                mime_type=uploaded.mimetype
+        if not response.ok:
+            app.logger.error(
+                "Cloudflare error: %s",
+                response.text[:500]
             )
-
-            contents = [image_part, prompt]
-            mode = "edit"
-
-        # Generate or edit using Gemini
-        response = client.models.generate_content(
-            model=model,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_modalities=["TEXT", "IMAGE"]
-            )
-        )
-
-        # Extract generated image
-        generated_image = None
-        image_mime_type = "image/png"
-
-        for candidate in (response.candidates or []):
-            if not candidate.content:
-                continue
-
-            for part in (candidate.content.parts or []):
-                if part.inline_data and part.inline_data.data:
-                    generated_image = part.inline_data.data
-                    image_mime_type = (
-                        part.inline_data.mime_type or "image/png"
-                    )
-                    break
-
-            if generated_image:
-                break
-
-        if not generated_image:
             return jsonify({
-                "error": (
-                    "Gemini did not return an image. "
-                    "Try a different prompt or check model availability."
-                ),
-                "details": (response.text or "")[:300]
+                "error": "Cloudflare image generation failed.",
+                "details": response.text[:300]
             }), 502
 
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower()
+
+        # Cloudflare may return image bytes directly
+        if content_type.startswith("image/"):
+            image_bytes = response.content
+            mime_type = content_type.split(";")[0]
+
+        else:
+            # Also support a JSON/base64 image response
+            result = response.json()
+
+            if not result.get("success", True):
+                raise RuntimeError(str(result.get("errors")))
+
+            image_data = (
+                result.get("result", {}).get("image")
+            )
+
+            if not image_data:
+                raise RuntimeError(
+                    "Cloudflare did not return image data."
+                )
+
+            image_bytes = base64.b64decode(image_data)
+            mime_type = "image/jpeg"
+
         encoded = base64.b64encode(
-            generated_image
+            image_bytes
         ).decode("ascii")
 
         return jsonify({
-            "image": f"data:{image_mime_type};base64,{encoded}",
-            "mode": mode
+            "image": f"data:{mime_type};base64,{encoded}",
+            "mode": "generate"
         })
 
     except Exception as exc:
-        app.logger.exception("NUH AI Gemini image request failed")
-
-        error_text = str(exc)
-        error_lower = error_text.lower()
-
-        if "429" in error_text or "resource_exhausted" in error_lower:
-            message = "Gemini image generation limit reached. Try again later."
-
-        elif "403" in error_text or "permission_denied" in error_lower:
-            message = "Gemini API permission denied. Check your API key and model access."
-
-        elif "404" in error_text or "not_found" in error_lower:
-            message = "Gemini image model not found or unavailable."
-
-        elif "api_key" in error_lower or "api key" in error_lower:
-            message = "Check your GEMINI_API_KEY in Render Environment."
-
-        else:
-            message = "Gemini image generation failed. Please try again."
+        app.logger.exception("Cloudflare image generation failed")
 
         return jsonify({
-            "error": message,
-            "details": error_text[:300]
+            "error": "Image generation failed. Please try again.",
+            "details": str(exc)[:300]
         }), 502
+
 
 
 # ---------------- ERROR HANDLING ----------------
